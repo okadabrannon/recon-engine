@@ -1,0 +1,147 @@
+<div align="center">
+
+# ▲ recon-engine
+
+**Fast, explainable inventory reconciliation.**
+Book vs. physical count in seconds, with every variance traced to a likely root cause.
+
+![Python](https://img.shields.io/badge/python-3.10%2B-38bdf8?style=flat-square)
+![DuckDB](https://img.shields.io/badge/engine-DuckDB-fbbf24?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-34d399?style=flat-square)
+[![CI](https://github.com/okadabrannon/recon-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/okadabrannon/recon-engine/actions/workflows/ci.yml)
+
+### [▶ Open the live demo report](https://okadabrannon.github.io/recon-engine/)
+
+<a href="https://okadabrannon.github.io/recon-engine/"><img src="docs/report-preview.svg" alt="recon-engine HTML report" width="960"></a>
+
+</div>
+
+---
+
+## Why this exists
+
+Most reconciliation tools stop at *"SKU 1119 is off by 5,522 units."* An auditor's real job starts there: **why** is it off?
+
+`recon-engine` encodes the checks an experienced inventory auditor runs by hand, and it applies them to every SKU automatically:
+
+| Root cause | What it catches |
+|---|---|
+| **Unit-of-measure mismatch** | Count is exactly 6×, 12×, 24×… the book (eaches counted vs. cases booked) |
+| **Duplicate posting** | Exactly 2× (double count across lines, or a receipt posted twice) |
+| **Transposition error** | 154 vs. 145: same digits, difference divisible by 9 |
+| **Timing / cut-off** | Variance matches open in-transit or unposted transactions |
+| **Not counted** | On the book, with no count record (missed location or tag) |
+| **Not in system** | Counted, with no book record (unrecorded receipt or SKU setup gap) |
+| **Shrink / loss** | Small shortages within a configurable threshold |
+| **Overage / unposted receipt** | Small overages within a configurable threshold |
+| **Unexplained** | Everything else, flagged for investigation |
+
+Every exception also comes with a plain-English **evidence** note, so a manager can act on the report without reading SQL.
+
+## Outputs
+
+- **Interactive HTML report**: a single self-contained file with KPIs, an accuracy ring, root-cause and zone breakdowns, and a searchable, sortable, filterable exceptions table. Email it, open it offline or print it.
+- **Formatted Excel workbook**: Summary, Exceptions, Root Causes, Locations and Full Detail sheets, with tables, number formats and data bars, ready for Power BI.
+- **Terminal summary** for quick reads.
+
+## Quick start
+
+```bash
+git clone https://github.com/okadabrannon/recon-engine.git
+cd recon-engine
+pip install -e .
+
+python scripts/generate_sample_data.py   # seeded demo warehouse
+recon sample_data/system_onhand.csv sample_data/physical_count.csv \
+      --txns sample_data/open_transactions.csv --out reports
+```
+
+```
+  ▲ recon-engine v0.1.0
+
+  SKUs reviewed               426
+  SKU accuracy              86.9%
+  Dollar accuracy           90.6%
+  Net variance             48,041  USD
+  Gross variance          239,105  USD
+  Exceptions                   56   (96% of $ explained)
+
+  ✓ reports/recon_report.html
+  ✓ reports/recon_report.xlsx
+```
+
+## Use your own data
+
+You need two CSV or Excel files:
+
+| File | Required columns | Optional columns |
+|---|---|---|
+| System / book | `sku`, `system_qty` | `unit_cost`, `description`, `location`, `uom` |
+| Physical count | `sku`, `counted_qty` | `location` |
+| Open transactions *(optional)* | `sku`, `qty` | anything else |
+
+Different column names? Map them:
+
+```bash
+recon book.xlsx count.xlsx --system-qty-col on_hand --count-qty-col qty_counted --qty-tol 0.01 --value-tol 50
+```
+
+Or use it from Python, or in a notebook:
+
+```python
+from reconengine import reconcile, render_html, render_excel, ReconConfig
+
+cfg = ReconConfig(qty_tolerance_pct=0.01, value_tolerance=50, company="Acme Distribution")
+cfg.system_columns["qty"] = "on_hand"
+
+res = reconcile("book.csv", "count.csv", open_txns="in_transit.csv", config=cfg)
+print(res.summary)
+res.by_cause            # pandas DataFrame
+render_html(res, "out/report.html")
+render_excel(res, "out/report.xlsx")
+```
+
+## How it works
+
+```
+book.csv ─┐
+          ├─► DuckDB  FULL OUTER JOIN + aggregation ─► variance per SKU ─► root-cause rules ─► HTML / Excel
+count.csv ┘        (duplicate count lines summed)         (qty, $, %)       (ordered by evidence)
+open_txns ─────────────────────────────────────────────────────┘
+```
+
+- **DuckDB** handles millions of rows on a laptop, with no database server to install.
+- Rules run in order of how strong the evidence is, and the first match wins.
+- A SKU is **accurate** only when it passes both the quantity and the dollar tolerance (defaults: ±2% and $25).
+
+## Project layout
+
+```
+src/reconengine/
+  engine.py        DuckDB reconciliation + summaries
+  rootcause.py     audit root-cause rules
+  report_html.py   interactive HTML report
+  report_excel.py  formatted Excel workbook
+  cli.py           `recon` command
+scripts/generate_sample_data.py   seeded demo warehouse with planted variances
+tests/                            pytest suite
+```
+
+## Roadmap
+
+- [ ] AI-written executive summary of the top variances (optional, via an LLM API key)
+- [ ] Power BI template (.pbit) wired to the Excel output
+- [ ] Count-to-count trend tracking across cycles
+- [ ] ABC-weighted accuracy and recount recommendations
+- [ ] Streamlit web app: drag in two files, get the report
+
+## Need this run on your data?
+
+Built by **Brannon Okada** of **Blue Peak Intelligence**, drawing on 9 years of inventory control and audit work in distribution.
+
+I offer fixed-price reconciliation reviews: send your book and count exports and get this report back, with a short findings memo.
+📧 okadabrannon@gmail.com
+
+---
+
+<sub>MIT licensed. Sample data is synthetic.</sub>

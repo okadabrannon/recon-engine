@@ -1,0 +1,76 @@
+"""Audit root-cause rules.
+
+Each variance is tested against the patterns an inventory auditor checks by
+hand, in order of how definitive the evidence is. The first rule that fits wins,
+and every classification carries a plain-English evidence note.
+"""
+from __future__ import annotations
+
+from .config import ReconConfig
+
+CAUSES = [
+    "Not counted",
+    "Not in system",
+    "Timing / cut-off",
+    "Duplicate posting",
+    "Unit-of-measure mismatch",
+    "Transposition error",
+    "Shrink / loss",
+    "Overage / unposted receipt",
+    "Unexplained",
+]
+
+
+def _fmt(n: float) -> str:
+    return f"{n:,.0f}" if float(n).is_integer() else f"{n:,.2f}"
+
+
+def _is_transposition(a: float, b: float) -> bool:
+    if not (float(a).is_integer() and float(b).is_integer()) or a == b:
+        return False
+    sa, sb = str(int(abs(a))), str(int(abs(b)))
+    return len(sa) == len(sb) and len(sa) > 1 and sorted(sa) == sorted(sb) and (a - b) % 9 == 0
+
+
+def classify(r, cfg: ReconConfig) -> tuple[str, str]:
+    sys_q, cnt_q, var = float(r.system_qty), float(r.count_qty), float(r.variance_qty)
+    value = float(r.variance_value)
+    pct = abs(var / sys_q) if sys_q else (0.0 if var == 0 else 1.0)
+
+    if pct <= cfg.qty_tolerance_pct and abs(value) <= cfg.value_tolerance:
+        return "Within tolerance", "Variance inside count tolerance"
+
+    if r.in_system and not r.in_count:
+        return "Not counted", f"Book shows {_fmt(sys_q)} but no count record. Check for a missed location or tag."
+    if r.in_count and not r.in_system:
+        return "Not in system", f"Counted {_fmt(cnt_q)} with no book record or cost. Likely an unrecorded receipt or SKU setup gap."
+
+    open_q = float(r.open_txn_qty or 0)
+    if open_q and abs(abs(var) - abs(open_q)) <= max(1.0, cfg.qty_tolerance_pct * sys_q):
+        return "Timing / cut-off", f"{_fmt(abs(open_q))} units in open transactions explain the gap."
+
+    if sys_q > 0 and cnt_q > 0:
+        if cnt_q == 2 * sys_q:
+            note = f"Count is exactly double the book ({_fmt(cnt_q)} vs {_fmt(sys_q)})"
+            if r.count_lines > 1:
+                note += f" across {int(r.count_lines)} count lines"
+            return "Duplicate posting", note + ". Likely a double count."
+        if sys_q == 2 * cnt_q:
+            return "Duplicate posting", f"Book is exactly double the count ({_fmt(sys_q)} vs {_fmt(cnt_q)}). Likely a duplicate receipt."
+
+        hi, lo = max(sys_q, cnt_q), min(sys_q, cnt_q)
+        ratio = hi / lo
+        if ratio.is_integer() and int(ratio) in cfg.uom_factors:
+            a, b = ("Count", "book") if cnt_q > sys_q else ("Book", "count")
+            return ("Unit-of-measure mismatch",
+                    f"{a} is exactly {int(ratio)}x the {b}. Likely eaches vs. cases of {int(ratio)}.")
+
+        if _is_transposition(sys_q, cnt_q):
+            return "Transposition error", f"{_fmt(sys_q)} vs {_fmt(cnt_q)}: same digits, difference divisible by 9."
+
+    if var < 0 and pct <= cfg.shrink_max_pct:
+        return "Shrink / loss", f"Short {_fmt(abs(var))} units ({pct:.1%} of book)."
+    if var > 0 and pct <= cfg.shrink_max_pct:
+        return "Overage / unposted receipt", f"Over {_fmt(var)} units ({pct:.1%} of book). Check unposted receipts or returns."
+
+    return "Unexplained", f"{'Short' if var < 0 else 'Over'} {_fmt(abs(var))} units ({pct:.0%}). Needs investigation."
