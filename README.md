@@ -137,7 +137,7 @@ tests/                            pytest suite
 
 ## Need this run on your data?
 
-Built by **Brannon Okada** of **Blue Peak Intelligence**, drawing on 9 years of inventory control and audit work in distribution.
+Built by **Brannon Okada** of **Blue Peak Intelligence**, drawing on 8+ years of inventory control and audit work in distribution.
 
 I offer fixed-price reconciliation reviews: send your book and count exports and get this report back, with a short findings memo.
 📧 okadabrannon@gmail.com
