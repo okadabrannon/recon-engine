@@ -33,7 +33,7 @@ def _write_table(ws, df: pd.DataFrame, name: str, formats: dict[str, str], start
         c.alignment = Alignment(vertical="center")
     for i, row in enumerate(df.itertuples(index=False), start_row + 1):
         for j, v in enumerate(row, 1):
-            if isinstance(v, float) and pd.isna(v):
+            if pd.isna(v):
                 v = None
             c = ws.cell(row=i, column=j, value=v.item() if hasattr(v, "item") else v)
             fmt = formats.get(headers[j - 1])

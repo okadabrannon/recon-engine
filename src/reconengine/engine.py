@@ -203,7 +203,7 @@ def reconcile(
             FROM varied v
             LEFT JOIN txn t ON t.sku = v.sku AND t.loc = {"v.loc" if txn_by_loc else "''"}
         )
-        SELECT sku, description, location, uom, unit_cost, system_qty, count_qty, count_lines,
+        SELECT sku, CAST(description AS VARCHAR) AS description, CAST(location AS VARCHAR) AS location, CAST(uom AS VARCHAR) AS uom, unit_cost, system_qty, count_qty, count_lines,
                CASE WHEN txn_rank = 1 THEN coalesce(txn_qty, 0) ELSE 0 END AS open_txn_qty,
                in_system, in_count, variance_qty, variance_value,
                blank_count_lines, blank_system_lines, sku_in_system
