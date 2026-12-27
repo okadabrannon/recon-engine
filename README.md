@@ -30,8 +30,9 @@ Most reconciliation tools stop at *"SKU 1119 is off by 5,522 units."* An auditor
 | **Duplicate posting** | Exactly 2× (double count across lines, or a receipt posted twice) |
 | **Transposition error** | 154 vs. 145: same digits, difference divisible by 9 |
 | **Timing / cut-off** | Variance matches open in-transit or unposted transactions |
-| **Not counted** | On the book, with no count record (missed location or tag) |
+| **Not counted** | On the book, with no count record or a blank count (missed location or tag) |
 | **Not in system** | Counted, with no book record (unrecorded receipt or SKU setup gap) |
+| **Blank system qty** | Book quantity is empty, so the variance is unknown |
 | **Shrink / loss** | Small shortages within a configurable threshold |
 | **Overage / unposted receipt** | Small overages within a configurable threshold |
 | **Unexplained** | Everything else, flagged for investigation |
@@ -60,11 +61,13 @@ recon sample_data/system_onhand.csv sample_data/physical_count.csv \
   ▲ recon-engine v0.1.0
 
   SKUs reviewed               426
-  SKU accuracy              86.9%
-  Dollar accuracy           90.6%
-  Net variance             48,041  USD
-  Gross variance          239,105  USD
-  Exceptions                   56   (96% of $ explained)
+  SKU accuracy              86.9%   (includes uncounted SKUs as exceptions)
+  Dollar accuracy           92.4%   (counted items only)
+  Net variance             96,198  USD   (counted items only)
+  Gross variance          190,948  USD   (counted items only)
+  Uncounted book value     48,157  USD   (5 SKUs)
+  Blank system qty              0  SKUs  (variance unknown)
+  Exceptions                   56   (95% of variance $ explained)
 
   ✓ reports/recon_report.html
   ✓ reports/recon_report.xlsx
@@ -78,7 +81,26 @@ You need two CSV or Excel files:
 |---|---|---|
 | System / book | `sku`, `system_qty` | `unit_cost`, `description`, `location`, `uom` |
 | Physical count | `sku`, `counted_qty` | `location` |
-| Open transactions *(optional)* | `sku`, `qty` | anything else |
+| Open transactions *(optional)* | `sku`, `qty` | `location` (used with `--by-location`), anything else |
+
+How values are read:
+
+- **SKUs are text**, so `00123` and `123` stay separate. Excel numbers shown with leading zeros (a `00000` format) keep them too.
+- **Quantities** can use thousands separators (`1,200`, quoted in CSV). Anything else that isn't a number stops the run with an error naming the file and row.
+- **Blank is not zero.** A blank count is "Not counted" and a blank system quantity is "Blank system qty". Enter `0` when you mean zero. Neither is counted as variance (see [How variance is calculated](#how-variance-is-calculated)).
+- **CSV files** can be UTF-8 or Windows-1252 (cp1252).
+
+### Reconcile by location
+
+By default all locations of a SKU are netted together, so 40 short in one bin and 40 over in another looks accurate. The report warns when that happens. To reconcile each SKU in each location instead (both files need `location`):
+
+```bash
+recon book.csv count.csv --by-location
+```
+
+In Python, use `ReconConfig(match_on="sku_location")`. Location codes must match between the files, ignoring case and surrounding spaces.
+
+Warnings about offsetting locations, blank quantities and SKUs merged despite different capitalization appear in the terminal, both reports and `res.warnings`.
 
 Different column names? Map them:
 
@@ -101,6 +123,22 @@ render_html(res, "out/report.html")
 render_excel(res, "out/report.xlsx")
 ```
 
+## How variance is calculated
+
+Variance is `counted qty − system qty`, valued at unit cost, and covers **counted items only**.
+
+| Figure | What it covers |
+|---|---|
+| **Net / gross variance** | Items with both a count and a complete system quantity |
+| **Uncounted book value** | Book value of SKUs marked "Not counted", with the number of SKUs. If a SKU is short and only some of its count lines are blank, this is the part of the book the other lines don't cover |
+| **Blank system qty** | Number of items with a blank system quantity on any line. Their variance is unknown, so they are left out |
+| **SKU accuracy** | All items. Uncounted SKUs and blank system quantities count as exceptions |
+| **Dollar accuracy** | Counted items only: 1 − gross variance ÷ the book value of those same items. Shown as n/a when nothing with book value was counted |
+
+An item with neither a count nor a system quantity appears in both the uncounted and blank system counts.
+
+> **Changed:** uncounted stock used to be included in net and gross variance as if it had been counted as 0, and dollar accuracy was measured against the full book value. In the sample data, net variance moved from $48,041 to $96,198, gross variance from $239,105 to $190,948 and dollar accuracy from 90.6% to 92.4%. The $48,157 difference is now reported as uncounted book value. Don't compare variance or dollar accuracy with reports made before this change.
+
 ## How it works
 
 ```
@@ -118,6 +156,7 @@ open_txns ───────────────────────�
 
 ```
 src/reconengine/
+  loader.py        CSV / Excel reading and number parsing
   engine.py        DuckDB reconciliation + summaries
   rootcause.py     audit root-cause rules
   report_html.py   interactive HTML report
