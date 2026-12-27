@@ -15,6 +15,7 @@ CAUSES = [
     "Not in system",
     "Blank system qty",
     "Timing / cut-off",
+    "Possible wrong location",
     "Duplicate posting",
     "Unit-of-measure mismatch",
     "Transposition error",
@@ -65,15 +66,21 @@ def classify(r, cfg: ReconConfig) -> tuple[str, str]:
     if r.blank_count_lines and var < 0:
         return ("Not counted", f"{int(r.blank_count_lines)} count line(s) are blank. The other lines total "
                                f"{_fmt(cnt_q)} against a book of {_fmt(sys_q)}.")
-    if r.in_count and not r.in_system and r.sku_in_system:
+    # Stock in an unbooked location is only "Not in system" if no other location is short by it.
+    if r.in_count and not r.in_system and r.sku_in_system and not r.moved_stock:
         return "Not in system", (f"Counted {_fmt(cnt_q)} here, but the book only has this SKU in other locations. "
                                  "Likely misplaced stock or an unrecorded move.")
-    if r.in_count and not r.in_system:
+    if r.in_count and not r.in_system and not r.moved_stock:
         return "Not in system", f"Counted {_fmt(cnt_q)} with no book record or cost. Likely an unrecorded receipt or SKU setup gap."
 
     open_q = float(r.open_txn_qty or 0)
     if open_q and abs(abs(var) - abs(open_q)) <= max(1.0, cfg.qty_tolerance_pct * sys_q):
         return "Timing / cut-off", f"{_fmt(abs(open_q))} units in open transactions explain the gap."
+
+    if r.moved_stock:
+        return ("Possible wrong location",
+                f"{'Short' if var < 0 else 'Over'} {_fmt(abs(var))} here, offset by {r.moved_stock}. This SKU nets to "
+                "zero across its locations. Likely an unrecorded move or a count under the wrong location.")
 
     if sys_q > 0 and cnt_q > 0:
         if cnt_q == 2 * sys_q:
