@@ -12,6 +12,7 @@ CAUSE_COLORS = {
     "Not in system": "#a78bfa",
     "Blank system qty": "#fb923c",
     "Timing / cut-off": "#38bdf8",
+    "Possible wrong location": "#818cf8",
     "Duplicate posting": "#f472b6",
     "Unit-of-measure mismatch": "#22d3ee",
     "Transposition error": "#facc15",

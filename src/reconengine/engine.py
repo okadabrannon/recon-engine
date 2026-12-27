@@ -105,6 +105,33 @@ def _offset_warning(con: duckdb.DuckDBPyConnection) -> str | None:
             f"{examples(found)}. Reconcile by SKU + location (--by-location) to see each one.")
 
 
+def _moved_stock(detail: pd.DataFrame) -> pd.Series:
+    """For SKU + location rows, the other locations that cancel out this one's variance.
+
+    Text like "OVERFLOW +5" when the SKU's variances net to exactly zero with at least one
+    short and one over, otherwise ''. A SKU with any unknown quantity is left out.
+    """
+    var = detail["variance_qty"].where(detail["blank_count_lines"].eq(0))
+    # Nothing booked and no count record is an empty location, not an uncounted one.
+    empty = (~detail["in_count"] & detail["system_qty"].eq(0)
+             & detail["blank_count_lines"].eq(0) & detail["blank_system_lines"].eq(0))
+    var = var.mask(empty, 0.0)
+    skus = var.groupby(detail["sku"])
+    # Rounding only removes floating-point noise, as in _offset_warning.
+    moved = (skus.transform("count").eq(skus.transform("size")) & skus.transform("sum").round(6).eq(0)
+             & skus.transform("min").round(6).lt(0) & skus.transform("max").round(6).gt(0)
+             & var.round(6).ne(0))
+
+    out = pd.Series("", index=detail.index, dtype=object)
+    rows = detail[moved]
+    for _, group in rows.groupby("sku"):
+        parts = {i: f"{loc if isinstance(loc, str) and loc else '(no location)'} {v:+,.10g}"
+                 for i, loc, v in zip(group.index, group["location"], group["variance_qty"].round(6))}
+        for i in parts:
+            out[i] = ", ".join(text for j, text in parts.items() if j != i)
+    return out
+
+
 def reconcile(
     system: str | Path | pd.DataFrame,
     count: str | Path | pd.DataFrame,
@@ -215,8 +242,9 @@ def reconcile(
     if by_loc:
         detail["location"] = detail["location"].str.strip().str.upper()
 
+    detail["moved_stock"] = _moved_stock(detail) if by_loc else ""
     causes = detail.apply(lambda r: classify(r, cfg), axis=1, result_type="expand")
-    detail = detail.drop(columns="sku_in_system")
+    detail = detail.drop(columns=["sku_in_system", "moved_stock"])
     detail["root_cause"] = causes[0]
     detail["evidence"] = causes[1]
 

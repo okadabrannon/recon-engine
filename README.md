@@ -30,6 +30,7 @@ Most reconciliation tools stop at *"SKU 1119 is off by 5,522 units."* An auditor
 | **Duplicate posting** | Exactly 2× (double count across lines, or a receipt posted twice) |
 | **Transposition error** | 154 vs. 145: same digits, difference divisible by 9 |
 | **Timing / cut-off** | Variance matches open in-transit or unposted transactions |
+| **Possible wrong location** | With `--by-location`: a SKU is short in one location and over in another, and its variances net to exactly zero |
 | **Not counted** | On the book, with no count record or a blank count (missed location or tag) |
 | **Not in system** | Counted, with no book record (unrecorded receipt or SKU setup gap) |
 | **Blank system qty** | Book quantity is empty, so the variance is unknown |
@@ -99,6 +100,8 @@ recon book.csv count.csv --by-location
 ```
 
 In Python, use `ReconConfig(match_on="sku_location")`. Location codes must match between the files, ignoring case and surrounding spaces.
+
+When a SKU's variances across its locations net to exactly zero, they are labeled "Possible wrong location", and the evidence note names the other locations. This includes stock counted in a location with no book record. SKUs with an uncounted or blank quantity in any location are skipped, because their total is unknown.
 
 Warnings about offsetting locations, blank quantities and SKUs merged despite different capitalization appear in the terminal, both reports and `res.warnings`.
 
