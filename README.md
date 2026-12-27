@@ -30,8 +30,9 @@ Most reconciliation tools stop at *"SKU 1119 is off by 5,522 units."* An auditor
 | **Duplicate posting** | Exactly 2× (double count across lines, or a receipt posted twice) |
 | **Transposition error** | 154 vs. 145: same digits, difference divisible by 9 |
 | **Timing / cut-off** | Variance matches open in-transit or unposted transactions |
-| **Not counted** | On the book, with no count record (missed location or tag) |
+| **Not counted** | On the book, with no count record or a blank count (missed location or tag) |
 | **Not in system** | Counted, with no book record (unrecorded receipt or SKU setup gap) |
+| **Blank system qty** | Book quantity is empty, so the variance is unknown |
 | **Shrink / loss** | Small shortages within a configurable threshold |
 | **Overage / unposted receipt** | Small overages within a configurable threshold |
 | **Unexplained** | Everything else, flagged for investigation |
@@ -78,7 +79,26 @@ You need two CSV or Excel files:
 |---|---|---|
 | System / book | `sku`, `system_qty` | `unit_cost`, `description`, `location`, `uom` |
 | Physical count | `sku`, `counted_qty` | `location` |
-| Open transactions *(optional)* | `sku`, `qty` | anything else |
+| Open transactions *(optional)* | `sku`, `qty` | `location` (used with `--by-location`), anything else |
+
+How values are read:
+
+- **SKUs are text**, so `00123` and `123` stay separate. Excel numbers shown with leading zeros (a `00000` format) keep them too.
+- **Quantities** can use thousands separators (`1,200`, quoted in CSV). Anything else that isn't a number stops the run with an error naming the file and row.
+- **Blank is not zero.** A blank count is "Not counted" and a blank system quantity is "Blank system qty". Enter `0` when you mean zero. Uncounted SKUs still show their book quantity as variance.
+- **CSV files** can be UTF-8 or Windows-1252 (cp1252).
+
+### Reconcile by location
+
+By default all locations of a SKU are netted together, so 40 short in one bin and 40 over in another looks accurate. The report warns when that happens. To reconcile each SKU in each location instead (both files need `location`):
+
+```bash
+recon book.csv count.csv --by-location
+```
+
+In Python, use `ReconConfig(match_on="sku_location")`. Location codes must match between the files, ignoring case and surrounding spaces.
+
+Warnings about offsetting locations, blank quantities and SKUs merged despite different capitalization appear in the terminal, both reports and `res.warnings`.
 
 Different column names? Map them:
 
@@ -118,6 +138,7 @@ open_txns ───────────────────────�
 
 ```
 src/reconengine/
+  loader.py        CSV / Excel reading and number parsing
   engine.py        DuckDB reconciliation + summaries
   rootcause.py     audit root-cause rules
   report_html.py   interactive HTML report

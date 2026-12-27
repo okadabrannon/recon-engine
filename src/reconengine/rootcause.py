@@ -6,11 +6,14 @@ and every classification carries a plain-English evidence note.
 """
 from __future__ import annotations
 
+import math
+
 from .config import ReconConfig
 
 CAUSES = [
     "Not counted",
     "Not in system",
+    "Blank system qty",
     "Timing / cut-off",
     "Duplicate posting",
     "Unit-of-measure mismatch",
@@ -37,11 +40,28 @@ def classify(r, cfg: ReconConfig) -> tuple[str, str]:
     value = float(r.variance_value)
     pct = abs(var / sys_q) if sys_q else (0.0 if var == 0 else 1.0)
 
+    # Blank quantities are unknown, so they are settled before any arithmetic rule.
+    if r.blank_count_lines and not r.in_count:
+        book = "The book quantity is blank too" if math.isnan(sys_q) else f"Book shows {_fmt(sys_q)}"
+        return "Not counted", f"The count quantity is blank. {book}. Count it, or enter 0 if there is none."
+    if math.isnan(sys_q):
+        counted = f"Counted {_fmt(cnt_q)}" if r.in_count else "Not counted either"
+        return "Blank system qty", f"The system quantity is blank, so the variance is unknown. {counted}."
+
     if pct <= cfg.qty_tolerance_pct and abs(value) <= cfg.value_tolerance:
         return "Within tolerance", "Variance inside count tolerance"
 
+    if r.blank_system_lines:
+        return ("Blank system qty", f"{int(r.blank_system_lines)} system line(s) have a blank quantity, "
+                                    f"so the book total of {_fmt(sys_q)} is incomplete.")
+    if r.blank_count_lines and var < 0:
+        return ("Not counted", f"{int(r.blank_count_lines)} count line(s) are blank. The other lines total "
+                               f"{_fmt(cnt_q)} against a book of {_fmt(sys_q)}.")
     if r.in_system and not r.in_count:
         return "Not counted", f"Book shows {_fmt(sys_q)} but no count record. Check for a missed location or tag."
+    if r.in_count and not r.in_system and r.sku_in_system:
+        return "Not in system", (f"Counted {_fmt(cnt_q)} here, but the book only has this SKU in other locations. "
+                                 "Likely misplaced stock or an unrecorded move.")
     if r.in_count and not r.in_system:
         return "Not in system", f"Counted {_fmt(cnt_q)} with no book record or cost. Likely an unrecorded receipt or SKU setup gap."
 

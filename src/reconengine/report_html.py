@@ -10,6 +10,7 @@ from .engine import ReconResult
 CAUSE_COLORS = {
     "Not counted": "#f59e0b",
     "Not in system": "#a78bfa",
+    "Blank system qty": "#fb923c",
     "Timing / cut-off": "#38bdf8",
     "Duplicate posting": "#f472b6",
     "Unit-of-measure mismatch": "#22d3ee",
@@ -38,6 +39,8 @@ def render_html(result: ReconResult, path: str | Path, sources: dict | None = No
         "sources": sources or {},
         "tolerance": {"qty_pct": cfg.qty_tolerance_pct, "value": cfg.value_tolerance},
         "summary": result.summary,
+        "unit": cfg.unit_label,
+        "warnings": result.warnings,
         "causes": _records(result.by_cause, ["root_cause", "skus", "net_units", "net_value", "gross_value"]),
         "locations": _records(result.by_location, ["location", "skus", "accurate_skus", "accuracy", "net_value", "gross_value"]),
         "rows": _records(
@@ -91,6 +94,10 @@ h1{font-size:28px;font-weight:700;letter-spacing:-.02em;
 .meta{display:flex;gap:8px;flex-wrap:wrap}
 .chip{font-size:12px;color:var(--muted);padding:6px 11px;border-radius:999px;background:var(--panel);border:1px solid var(--line)}
 .chip b{color:var(--text);font-weight:600}
+
+/* warnings */
+.warnings{border-color:rgba(251,191,36,.35);margin-bottom:16px}
+.card.warnings h2{color:var(--warn)} .warnings li{margin:0 0 6px 18px;font-size:13px;overflow-wrap:anywhere}
 
 /* cards */
 .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:20px;
@@ -174,6 +181,8 @@ footer{margin-top:28px;display:flex;justify-content:space-between;color:var(--fa
     <div class="meta" id="meta"></div>
   </header>
 
+  <section class="card warnings" id="warnings" hidden><h2>Warnings</h2><ul id="warningList"></ul></section>
+
   <section class="grid kpis" id="kpis"></section>
 
   <section class="grid row2">
@@ -189,7 +198,7 @@ footer{margin-top:28px;display:flex;justify-content:space-between;color:var(--fa
     <div class="card fade" style="animation-delay:.29s">
       <h2>Zones <span class="count">by gross $ variance</span></h2>
       <div class="tbl-wrap" style="max-height:300px;border:none">
-        <table><thead><tr><th>Zone</th><th class="r">SKUs</th><th class="r">Accuracy</th><th class="r">Net $</th></tr></thead>
+        <table><thead><tr><th>Zone</th><th class="r" id="zoneUnit"></th><th class="r">Accuracy</th><th class="r">Net $</th></tr></thead>
         <tbody id="locs"></tbody></table>
       </div>
     </div>
@@ -216,12 +225,14 @@ footer{margin-top:28px;display:flex;justify-content:space-between;color:var(--fa
 const D = __DATA__;
 const S = D.summary, C = D.colors;
 const $ = id => document.getElementById(id);
-const money = (v, sign) => { const s = Math.abs(v).toLocaleString(undefined,{style:'currency',currency:'USD',maximumFractionDigits:0});
+const money = (v, sign) => { if(v==null) return '—'; const s = Math.abs(v).toLocaleString(undefined,{style:'currency',currency:'USD',maximumFractionDigits:0});
   return (v<0?'−':(sign&&v>0?'+':'')) + s; };
-const num = (v, sign) => (v<0?'−':(sign&&v>0?'+':'')) + Math.abs(v).toLocaleString(undefined,{maximumFractionDigits:2});
-const pct = (v, d=1) => (v*100).toFixed(d) + '%';
+const num = (v, sign) => v==null ? '—' : (v<0?'−':(sign&&v>0?'+':'')) + Math.abs(v).toLocaleString(undefined,{maximumFractionDigits:2});
+const pct = (v, d=1) => v==null ? '—' : (v*100).toFixed(d) + '%';
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const hex2rgba = (h,a) => { const n=parseInt(h.slice(1),16); return `rgba(${n>>16},${n>>8&255},${n&255},${a})`; };
+
+const tone = v => v==null?'':v<0?'bad':'good';
 
 $('company').textContent = D.company;
 $('title').textContent = D.title;
@@ -232,12 +243,16 @@ $('meta').innerHTML = [
 $('tol').textContent = `±${pct(D.tolerance.qty_pct,0)} / $${D.tolerance.value}`;
 $('explained').textContent = `${pct(S.explained_pct,0)} of exception $ explained`;
 
+$('zoneUnit').textContent = D.unit + 's';
+$('warnings').hidden = !D.warnings.length;
+$('warningList').innerHTML = D.warnings.map(w => `<li>${esc(w)}</li>`).join('');
+
 const kpis = [
-  ['SKU accuracy', pct(S.accuracy_pct), `${S.skus_accurate.toLocaleString()} of ${S.skus_reviewed.toLocaleString()} SKUs`, S.accuracy_pct>=.95?'good':S.accuracy_pct>=.9?'warn':'bad', 'rgba(52,211,153,.18)'],
+  [D.unit+' accuracy', pct(S.accuracy_pct), `${S.skus_accurate.toLocaleString()} of ${S.skus_reviewed.toLocaleString()} ${D.unit}s`, S.accuracy_pct>=.95?'good':S.accuracy_pct>=.9?'warn':'bad', 'rgba(52,211,153,.18)'],
   ['Dollar accuracy', pct(S.dollar_accuracy_pct), `of ${money(S.book_value)} book value`, S.dollar_accuracy_pct>=.98?'good':'warn', 'rgba(56,189,248,.18)'],
   ['Net variance', money(S.net_variance_value,true), `${num(S.net_variance_units,true)} units`, S.net_variance_value<0?'bad':'good', 'rgba(248,113,113,.16)'],
   ['Gross variance', money(S.gross_variance_value), 'absolute $ exposure', '', 'rgba(99,102,241,.2)'],
-  ['Exceptions', S.exceptions.toLocaleString(), 'SKUs outside tolerance', S.exceptions?'warn':'good', 'rgba(251,191,36,.16)'],
+  ['Exceptions', S.exceptions.toLocaleString(), D.unit+'s outside tolerance', S.exceptions?'warn':'good', 'rgba(251,191,36,.16)'],
   ['Explained', pct(S.explained_pct,0), 'of exception $ by rule', '', 'rgba(94,234,212,.18)'],
 ];
 $('kpis').innerHTML = kpis.map(([l,v,s,cls,g],i) =>
@@ -258,7 +273,7 @@ $('kpis').innerHTML = kpis.map(([l,v,s,cls,g],i) =>
       stroke-dasharray="${c}" stroke-dashoffset="${c}" transform="rotate(-90 100 100)"
       style="transition:stroke-dashoffset 1.4s cubic-bezier(.2,.8,.2,1)"/>
     <text x="100" y="98" text-anchor="middle" fill="#fff" font-size="34" font-weight="700" class="num">${pct(a)}</text>
-    <text x="100" y="122" text-anchor="middle" fill="#8a96b2" font-size="12" letter-spacing="1.5">SKU ACCURACY</text></svg>`;
+    <text x="100" y="122" text-anchor="middle" fill="#8a96b2" font-size="12" letter-spacing="1.5">${D.unit.toUpperCase()} ACCURACY</text></svg>`;
   requestAnimationFrame(()=>setTimeout(()=>{ ['arc','arcGlow'].forEach(id=>$(id).style.strokeDashoffset = c*(1-a)); },120));
   $('ringLegend').innerHTML = `<div><b class="num">${S.skus_reviewed.toLocaleString()}</b>reviewed</div>
     <div><b class="num">${S.missing_from_count}</b>not counted</div><div><b class="num">${S.not_in_system}</b>not in system</div>`;
@@ -270,7 +285,7 @@ $('kpis').innerHTML = kpis.map(([l,v,s,cls,g],i) =>
   $('causes').innerHTML = D.causes.map(c => `<div class="bar-row">
     <div class="name"><span class="dot" style="background:${C[c.root_cause]};box-shadow:0 0 10px ${C[c.root_cause]}"></span>${esc(c.root_cause)}</div>
     <div class="track"><div class="fill" data-w="${c.gross_value/max*100}" style="background:linear-gradient(90deg,${hex2rgba(C[c.root_cause],.55)},${C[c.root_cause]})"></div></div>
-    <div class="amt num">${money(c.gross_value)}<small>${c.skus} SKU${c.skus>1?'s':''}</small></div></div>`).join('')
+    <div class="amt num">${money(c.gross_value)}<small>${c.skus} ${D.unit}${c.skus>1?'s':''}</small></div></div>`).join('')
     || '<div class="count">No exceptions. Clean count.</div>';
   setTimeout(()=>document.querySelectorAll('.fill').forEach(f=>f.style.width=f.dataset.w+'%'),200);
 })();
@@ -300,6 +315,7 @@ function draw(){
   let rows = D.rows.filter(r => (!active.size || active.has(r.root_cause)) &&
     (!q || [r.sku,r.description,r.location,r.evidence,r.root_cause].join(' ').toLowerCase().includes(q)));
   rows.sort((a,b) => { let x=a[sortKey], y=b[sortKey];
+    if(x==null||y==null) return (x==null)-(y==null); // unknown values last
     if(sortAbs){x=Math.abs(x);y=Math.abs(y); return (y-x)*sortDir;}
     return (typeof x==='number' ? x-y : String(x).localeCompare(String(y)))*sortDir; });
   document.querySelectorAll('#head th').forEach(th=>th.classList.toggle('sorted', th.dataset.k===sortKey));
@@ -309,9 +325,9 @@ function draw(){
     <td><div class="sku">${esc(r.sku)}</div><div class="desc">${esc(r.description)}</div></td>
     <td>${esc(r.location)}</td>
     <td class="r num">${num(r.system_qty)}</td><td class="r num">${num(r.count_qty)}</td>
-    <td class="r num ${r.variance_qty<0?'bad':'good'}">${num(r.variance_qty,true)}</td>
+    <td class="r num ${tone(r.variance_qty)}">${num(r.variance_qty,true)}</td>
     <td class="r num">${pct(r.variance_pct,0)}</td>
-    <td class="r num ${r.variance_value<0?'bad':'good'}" style="font-weight:600">${money(r.variance_value,true)}</td>
+    <td class="r num ${tone(r.variance_value)}" style="font-weight:600">${money(r.variance_value,true)}</td>
     <td><span class="tag" style="color:${col};border-color:${hex2rgba(col,.35)};background:${hex2rgba(col,.08)}"><span class="dot" style="background:${col}"></span>${esc(r.root_cause)}</span></td>
     <td class="evidence">${esc(r.evidence)}</td></tr>`; }).join('')
     || '<tr><td colspan="9" style="text-align:center;color:var(--faint);padding:30px">No matching exceptions</td></tr>';

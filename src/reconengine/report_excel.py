@@ -54,6 +54,7 @@ def _write_table(ws, df: pd.DataFrame, name: str, formats: dict[str, str], start
 
 def render_excel(result: ReconResult, path: str | Path) -> Path:
     s, cfg = result.summary, result.config
+    unit = cfg.unit_label
     wb = Workbook()
 
     # ---- Summary
@@ -71,9 +72,9 @@ def render_excel(result: ReconResult, path: str | Path) -> Path:
     ws["B4"].font = Font(color=MUTED, italic=True)
 
     rows = [
-        ("SKUs reviewed", s["skus_reviewed"], UNITS),
-        ("SKUs within tolerance", s["skus_accurate"], UNITS),
-        ("SKU accuracy", s["accuracy_pct"], PCT),
+        (f"{unit}s reviewed", s["skus_reviewed"], UNITS),
+        (f"{unit}s within tolerance", s["skus_accurate"], UNITS),
+        (f"{unit} accuracy", s["accuracy_pct"], PCT),
         ("Book value", s["book_value"], MONEY),
         ("Net variance ($)", s["net_variance_value"], MONEY),
         ("Gross variance ($)", s["gross_variance_value"], MONEY),
@@ -90,6 +91,14 @@ def render_excel(result: ReconResult, path: str | Path) -> Path:
         b.alignment = Alignment(horizontal="right")
         for c in (a, b):
             c.border = Border(bottom=THIN)
+
+    if result.warnings:
+        top = 6 + len(rows) + 1
+        ws.cell(row=top, column=2, value="Warnings").font = Font(bold=True, size=12, color="B45309")
+        for i, text in enumerate(result.warnings, top + 1):
+            ws.merge_cells(start_row=i, start_column=2, end_row=i, end_column=8)
+            ws.cell(row=i, column=2, value=text).alignment = Alignment(wrap_text=True, vertical="top")
+            ws.row_dimensions[i].height = 15 * (len(text) // 90 + 1)
 
     # ---- Exceptions
     d = result.detail
@@ -109,7 +118,7 @@ def render_excel(result: ReconResult, path: str | Path) -> Path:
 
     # ---- Root causes
     ws = wb.create_sheet("Root Causes")
-    rc = result.by_cause.rename(columns={"root_cause": "Root Cause", "skus": "SKUs", "net_units": "Net Units",
+    rc = result.by_cause.rename(columns={"root_cause": "Root Cause", "skus": f"{unit}s", "net_units": "Net Units",
                                          "net_value": "Net $", "gross_value": "Gross $"})
     _write_table(ws, rc, "RootCauses", {"Net Units": UNITS, "Net $": MONEY, "Gross $": MONEY},
                  widths={"Root Cause": 30})
@@ -119,7 +128,7 @@ def render_excel(result: ReconResult, path: str | Path) -> Path:
 
     # ---- Locations
     ws = wb.create_sheet("Locations")
-    loc = result.by_location.rename(columns={"location": "Location", "skus": "SKUs", "accurate_skus": "Accurate SKUs",
+    loc = result.by_location.rename(columns={"location": "Location", "skus": f"{unit}s", "accurate_skus": f"Accurate {unit}s",
                                              "net_value": "Net $", "gross_value": "Gross $", "accuracy": "Accuracy"})
     _write_table(ws, loc, "Locations", {"Net $": MONEY, "Gross $": MONEY, "Accuracy": PCT})
 

@@ -13,6 +13,7 @@ import duckdb
 import pandas as pd
 
 from .config import ReconConfig
+from .loader import examples, load, null_text, parse_numbers
 from .rootcause import classify
 
 
@@ -23,29 +24,85 @@ class ReconResult:
     by_cause: pd.DataFrame
     by_location: pd.DataFrame
     config: ReconConfig = field(default_factory=ReconConfig)
+    warnings: list[str] = field(default_factory=list)
 
 
-def _load(path: str | Path | pd.DataFrame) -> pd.DataFrame:
-    if isinstance(path, pd.DataFrame):
-        return path.copy()
-    p = Path(path)
-    if p.suffix.lower() in {".xlsx", ".xls"}:
-        df = pd.read_excel(p)
-    else:
-        df = pd.read_csv(p)
-    df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
-    return df
-
-
-def _normalize(df: pd.DataFrame, mapping: dict[str, str], qty_name: str) -> pd.DataFrame:
+def _normalize(df: pd.DataFrame, mapping: dict[str, str], file: str) -> pd.DataFrame:
     df = df.rename(columns={v: k for k, v in mapping.items() if v in df.columns})
-    required = {"sku", "qty"}
-    missing = required - set(df.columns)
+    missing = {"sku", "qty"} - set(df.columns)
     if missing:
-        raise ValueError(f"{qty_name} file is missing required columns: {sorted(missing)}")
-    df["sku"] = df["sku"].astype(str).str.strip().str.upper()
-    df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0)
+        raise ValueError(f"{file} file is missing required columns: {sorted(missing)}")
+    df["sku_raw"] = df["sku"].astype(str).str.strip()
+    df["sku"] = df["sku_raw"].str.upper()
+    df["qty"] = parse_numbers(df, "qty", file, "quantity")
+    for col in ("description", "location", "uom"):
+        df[col] = null_text(df[col]) if col in df.columns else None
+    if "unit_cost" in df.columns:
+        df["unit_cost"] = null_text(df["unit_cost"])
+        df["unit_cost"] = parse_numbers(df, "unit_cost", file, "unit cost")
+    else:
+        df["unit_cost"] = float("nan")
+    # Location as a matching key: same clean-up as SKUs, '' when blank.
+    df["loc_key"] = df["location"].astype(object).where(df["location"].notna(), "").astype(str).str.strip().str.upper()
     return df
+
+
+def _input_warnings(files: dict[str, pd.DataFrame]) -> list[str]:
+    """Problems in the source rows that the totals alone would hide."""
+    out = []
+    effects = {
+        "System": 'Their book quantity is unknown, so they are flagged instead of being read as 0.',
+        "Count": 'They are treated as "Not counted", not as 0. As with any uncounted SKU, '
+                 "the uncounted book quantity still shows as variance.",
+        "Open transactions": "These rows are ignored.",
+    }
+    for file, df in files.items():
+        blank = df[df["qty"].isna()]
+        if len(blank):
+            rows = [f"{sku} (row {i})" for i, sku in zip(blank.index, blank["sku"])]
+            out.append(f"{file} file: {len(blank):,} row(s) with a blank quantity: {examples(rows)}. {effects[file]}")
+
+    spellings = pd.concat([df[["sku", "sku_raw"]] for df in files.values()]).drop_duplicates()
+    spellings = spellings[spellings.duplicated("sku", keep=False)]
+    if len(spellings):
+        groups = [" / ".join(sorted(g)) for _, g in spellings.groupby("sku")["sku_raw"]]
+        out.append(f"{len(groups):,} SKU(s) had spellings that differ only by capitalization and were merged: {examples(groups)}.")
+    return out
+
+
+def _offset_warning(con: duckdb.DuckDBPyConnection) -> str | None:
+    """SKUs whose location variances cancel out in the SKU total.
+
+    Only SKUs with a location on every row qualify, and locations with a blank
+    quantity are left out because their variance is unknown.
+    """
+    rows = con.execute(
+        """
+        WITH lines AS (
+            SELECT sku, loc_key, -qty AS qty, qty IS NULL AS is_blank FROM sys_raw
+            UNION ALL
+            SELECT sku, loc_key, qty, qty IS NULL FROM cnt_raw
+        ),
+        by_loc AS (
+            SELECT sku, loc_key, round(sum(qty), 6) AS var FROM lines
+            WHERE sku IN (SELECT sku FROM sys_raw) AND sku IN (SELECT sku FROM cnt_raw)
+              AND sku NOT IN (SELECT sku FROM lines WHERE loc_key = '')
+            GROUP BY sku, loc_key HAVING NOT bool_or(is_blank)
+        )
+        SELECT sku, list(loc_key ORDER BY abs(var) DESC, loc_key) FILTER (var <> 0) AS locs,
+               list(var ORDER BY abs(var) DESC, loc_key) FILTER (var <> 0) AS vars
+        FROM by_loc GROUP BY sku HAVING min(var) < 0 AND max(var) > 0
+        ORDER BY sum(abs(var)) - abs(sum(var)) DESC, sku
+        """
+    ).fetchall()
+    if not rows:
+        return None
+    found = []
+    for sku, locs, variances in rows:
+        parts = [f"{loc} {v:+,.10g}" for loc, v in zip(locs, variances)]
+        found.append(f"{sku} ({', '.join(parts[:4])}{', ...' if len(parts) > 4 else ''})")
+    return (f"{len(rows):,} SKU(s) have location variances that offset each other, so the SKU totals understate them: "
+            f"{examples(found)}. Reconcile by SKU + location (--by-location) to see each one.")
 
 
 def reconcile(
@@ -56,68 +113,112 @@ def reconcile(
 ) -> ReconResult:
     cfg = config or ReconConfig()
 
-    sys_df = _normalize(_load(system), cfg.system_columns, "System")
-    cnt_df = _normalize(_load(count), cfg.count_columns, "Count")
-    for col in ("description", "location", "unit_cost", "uom"):
-        if col not in sys_df.columns:
-            sys_df[col] = None
-    if "location" not in cnt_df.columns:
-        cnt_df["location"] = None
+    if cfg.match_on not in ("sku", "sku_location"):
+        raise ValueError(f"match_on must be 'sku' or 'sku_location', not {cfg.match_on!r}")
+    by_loc = cfg.match_on == "sku_location"
 
+    files = {"System": _normalize(load(system), cfg.system_columns, "System"),
+             "Count": _normalize(load(count), cfg.count_columns, "Count")}
+    if by_loc:
+        for file, df in files.items():
+            if not df["loc_key"].ne("").any():
+                raise ValueError(f"{file} file has no location column (or it is empty). "
+                                 "Reconciling by SKU + location needs one in both files.")
     if open_txns is not None:
-        txn_df = _normalize(_load(open_txns), cfg.txn_columns, "Open transactions")
-    else:
-        txn_df = pd.DataFrame({"sku": pd.Series(dtype=str), "qty": pd.Series(dtype=float)})
+        files["Open transactions"] = _normalize(load(open_txns), cfg.txn_columns, "Open transactions")
+    warnings = _input_warnings(files)
+
+    sys_df, cnt_df = files["System"], files["Count"]
+    txn_df = files.get("Open transactions", sys_df.iloc[:0])
+    # Without a location on every open transaction, they can only be matched by SKU.
+    txn_by_loc = by_loc and len(txn_df) > 0 and bool(txn_df["loc_key"].ne("").all())
 
     con = duckdb.connect()
     con.register("sys_raw", sys_df)
     con.register("cnt_raw", cnt_df)
     con.register("txn_raw", txn_df)
 
+    if not by_loc:
+        offset = _offset_warning(con)
+        if offset:
+            warnings.append(offset)
+
+    # `loc` is the location key when matching by SKU + location, otherwise always ''.
+    # A quantity is NULL when it is unknown: never counted, or blank in the system file.
+    loc, txn_loc = ("loc_key" if on else "''" for on in (by_loc, txn_by_loc))
     detail = con.execute(
-        """
+        f"""
         WITH sys AS (
-            SELECT sku,
+            SELECT sku, {loc}                      AS loc,
                    any_value(description)          AS description,
                    any_value(location)             AS location,
                    any_value(uom)                  AS uom,
-                   max(CAST(unit_cost AS DOUBLE))  AS unit_cost,
-                   sum(qty)                        AS system_qty
+                   max(unit_cost)                  AS unit_cost,
+                   sum(qty)                        AS system_qty,
+                   count(*) - count(qty)           AS blank_system_lines
+            FROM sys_raw GROUP BY ALL
+        ),
+        item AS (
+            SELECT sku, any_value(description) AS description, any_value(uom) AS uom, max(unit_cost) AS unit_cost
             FROM sys_raw GROUP BY sku
         ),
         cnt AS (
-            SELECT sku, any_value(location) AS count_location,
-                   sum(qty) AS count_qty, count(*) AS count_lines
-            FROM cnt_raw GROUP BY sku
+            SELECT sku, {loc} AS loc, any_value(location) AS count_location,
+                   sum(qty) AS count_qty, count(qty) AS count_lines,
+                   count(*) - count(qty) AS blank_count_lines
+            FROM cnt_raw GROUP BY ALL
         ),
-        txn AS (SELECT sku, sum(qty) AS open_txn_qty FROM txn_raw GROUP BY sku)
-        SELECT
-            coalesce(s.sku, c.sku)                         AS sku,
-            s.description,
-            coalesce(s.location, c.count_location)         AS location,
-            s.uom,
-            coalesce(s.unit_cost, 0)                       AS unit_cost,
-            coalesce(s.system_qty, 0)                      AS system_qty,
-            coalesce(c.count_qty, 0)                       AS count_qty,
-            coalesce(c.count_lines, 0)                     AS count_lines,
-            coalesce(t.open_txn_qty, 0)                    AS open_txn_qty,
-            s.sku IS NOT NULL                              AS in_system,
-            c.sku IS NOT NULL                              AS in_count,
-            coalesce(c.count_qty, 0) - coalesce(s.system_qty, 0)             AS variance_qty,
-            (coalesce(c.count_qty, 0) - coalesce(s.system_qty, 0))
-                * coalesce(s.unit_cost, 0)                                   AS variance_value
-        FROM sys s
-        FULL OUTER JOIN cnt c USING (sku)
-        LEFT JOIN txn t ON t.sku = coalesce(s.sku, c.sku)
-        ORDER BY abs(variance_value) DESC, abs(variance_qty) DESC
+        txn AS (SELECT sku, {txn_loc} AS loc, sum(qty) AS open_txn_qty FROM txn_raw GROUP BY ALL),
+        joined AS (
+            SELECT
+                coalesce(s.sku, c.sku)                         AS sku,
+                coalesce(s.loc, c.loc)                         AS loc,
+                coalesce(s.description, i.description)         AS description,
+                coalesce(s.location, c.count_location)         AS location,
+                coalesce(s.uom, i.uom)                         AS uom,
+                coalesce(s.unit_cost, i.unit_cost, 0)          AS unit_cost,
+                CASE WHEN s.sku IS NULL THEN 0 ELSE s.system_qty END AS system_qty,
+                c.count_qty,
+                coalesce(c.count_lines, 0)                     AS count_lines,
+                coalesce(c.blank_count_lines, 0)               AS blank_count_lines,
+                coalesce(s.blank_system_lines, 0)              AS blank_system_lines,
+                s.sku IS NOT NULL                              AS in_system,
+                coalesce(c.count_lines, 0) > 0                 AS in_count,
+                i.sku IS NOT NULL                              AS sku_in_system
+            FROM sys s
+            FULL OUTER JOIN cnt c ON s.sku = c.sku AND s.loc = c.loc
+            LEFT JOIN item i ON i.sku = coalesce(s.sku, c.sku)
+        ),
+        varied AS (
+            SELECT *, coalesce(count_qty, 0) - system_qty AS variance_qty,
+                   (coalesce(count_qty, 0) - system_qty) * unit_cost AS variance_value
+            FROM joined
+        ),
+        matched AS (
+            -- A SKU-level open quantity can explain only one location: the closest match.
+            SELECT v.*, t.open_txn_qty AS txn_qty,
+                   row_number() OVER (PARTITION BY v.sku, t.loc
+                                      ORDER BY abs(abs(v.variance_qty) - abs(t.open_txn_qty)), v.loc) AS txn_rank
+            FROM varied v
+            LEFT JOIN txn t ON t.sku = v.sku AND t.loc = {"v.loc" if txn_by_loc else "''"}
+        )
+        SELECT sku, description, location, uom, unit_cost, system_qty, count_qty, count_lines,
+               CASE WHEN txn_rank = 1 THEN coalesce(txn_qty, 0) ELSE 0 END AS open_txn_qty,
+               in_system, in_count, variance_qty, variance_value,
+               blank_count_lines, blank_system_lines, sku_in_system
+        FROM matched
+        ORDER BY abs(variance_value) DESC NULLS LAST, abs(variance_qty) DESC NULLS LAST, sku, loc
         """
     ).df()
+    if by_loc:
+        detail["location"] = detail["location"].str.strip().str.upper()
 
     detail["variance_pct"] = detail.apply(
         lambda r: (r.variance_qty / r.system_qty) if r.system_qty else (1.0 if r.variance_qty else 0.0),
         axis=1,
     )
     causes = detail.apply(lambda r: classify(r, cfg), axis=1, result_type="expand")
+    detail = detail.drop(columns="sku_in_system")
     detail["root_cause"] = causes[0]
     detail["evidence"] = causes[1]
     detail["within_tolerance"] = detail["root_cause"].eq("Within tolerance")
@@ -127,9 +228,9 @@ def reconcile(
     by_cause = con.execute(
         """
         SELECT root_cause, count(*) AS skus,
-               sum(variance_qty) AS net_units,
-               sum(variance_value) AS net_value,
-               sum(abs_value) AS gross_value
+               coalesce(sum(variance_qty), 0) AS net_units,
+               coalesce(sum(variance_value), 0) AS net_value,
+               coalesce(sum(abs_value), 0) AS gross_value
         FROM detail WHERE root_cause <> 'Within tolerance'
         GROUP BY root_cause ORDER BY gross_value DESC
         """
@@ -138,7 +239,8 @@ def reconcile(
         """
         SELECT coalesce(nullif(split_part(location, '-', 1), ''), '(none)') AS location, count(*) AS skus,
                sum(CASE WHEN within_tolerance THEN 1 ELSE 0 END) AS accurate_skus,
-               sum(variance_value) AS net_value, sum(abs_value) AS gross_value
+               coalesce(sum(variance_value), 0) AS net_value,
+               coalesce(sum(abs_value), 0) AS gross_value
         FROM detail GROUP BY 1 ORDER BY gross_value DESC
         """
     ).df()
@@ -167,4 +269,5 @@ def reconcile(
     summary["explained_pct"] = summary["explained_value"] / gross if gross else 1.0
 
     con.close()
-    return ReconResult(detail=detail, summary=summary, by_cause=by_cause, by_location=by_location, config=cfg)
+    return ReconResult(detail=detail, summary=summary, by_cause=by_cause, by_location=by_location,
+                       config=cfg, warnings=warnings)
