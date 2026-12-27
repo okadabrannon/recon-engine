@@ -51,9 +51,9 @@ def _input_warnings(files: dict[str, pd.DataFrame]) -> list[str]:
     """Problems in the source rows that the totals alone would hide."""
     out = []
     effects = {
-        "System": 'Their book quantity is unknown, so they are flagged instead of being read as 0.',
-        "Count": 'They are treated as "Not counted", not as 0. As with any uncounted SKU, '
-                 "the uncounted book quantity still shows as variance.",
+        "System": 'Their book quantity is unknown, so they are flagged and left out of the variance.',
+        "Count": 'They are treated as "Not counted", not as 0. '
+                 "Their stock is reported as uncounted book value, not as variance.",
         "Open transactions": "These rows are ignored.",
     }
     for file, df in files.items():
@@ -190,8 +190,9 @@ def reconcile(
             LEFT JOIN item i ON i.sku = coalesce(s.sku, c.sku)
         ),
         varied AS (
-            SELECT *, coalesce(count_qty, 0) - system_qty AS variance_qty,
-                   (coalesce(count_qty, 0) - system_qty) * unit_cost AS variance_value
+            -- NULL when either side is unknown.
+            SELECT *, CASE WHEN blank_system_lines = 0 THEN count_qty - system_qty END AS variance_qty,
+                   variance_qty * unit_cost AS variance_value
             FROM joined
         ),
         matched AS (
@@ -207,20 +208,27 @@ def reconcile(
                in_system, in_count, variance_qty, variance_value,
                blank_count_lines, blank_system_lines, sku_in_system
         FROM matched
-        ORDER BY abs(variance_value) DESC NULLS LAST, abs(variance_qty) DESC NULLS LAST, sku, loc
+        ORDER BY abs(coalesce(variance_value, system_qty * unit_cost)) DESC NULLS LAST,
+                 abs(coalesce(variance_qty, system_qty)) DESC NULLS LAST, sku, loc
         """
     ).df()
     if by_loc:
         detail["location"] = detail["location"].str.strip().str.upper()
 
-    detail["variance_pct"] = detail.apply(
-        lambda r: (r.variance_qty / r.system_qty) if r.system_qty else (1.0 if r.variance_qty else 0.0),
-        axis=1,
-    )
     causes = detail.apply(lambda r: classify(r, cfg), axis=1, result_type="expand")
     detail = detail.drop(columns="sku_in_system")
     detail["root_cause"] = causes[0]
     detail["evidence"] = causes[1]
+
+    # Uncounted stock is reported on its own, never as variance. If only some count lines
+    # were blank, the uncounted part is the book quantity that the other lines don't cover.
+    uncounted = detail["root_cause"].eq("Not counted")
+    detail["uncounted_qty"] = (detail["system_qty"] - detail["count_qty"].fillna(0)).where(uncounted)
+    detail["uncounted_value"] = detail["uncounted_qty"] * detail["unit_cost"]
+    detail.loc[uncounted, ["variance_qty", "variance_value"]] = float("nan")
+    # With nothing on the book, any variance is reported as 100%.
+    from_zero = detail["variance_qty"].ne(0).astype(float).where(detail["variance_qty"].notna())
+    detail["variance_pct"] = (detail["variance_qty"] / detail["system_qty"]).where(detail["system_qty"].ne(0), from_zero)
     detail["within_tolerance"] = detail["root_cause"].eq("Within tolerance")
     detail["abs_value"] = detail["variance_value"].abs()
 
@@ -230,9 +238,10 @@ def reconcile(
         SELECT root_cause, count(*) AS skus,
                coalesce(sum(variance_qty), 0) AS net_units,
                coalesce(sum(variance_value), 0) AS net_value,
-               coalesce(sum(abs_value), 0) AS gross_value
+               coalesce(sum(abs_value), 0) AS gross_value,
+               coalesce(sum(uncounted_value), 0) AS uncounted_value
         FROM detail WHERE root_cause <> 'Within tolerance'
-        GROUP BY root_cause ORDER BY gross_value DESC
+        GROUP BY root_cause ORDER BY gross_value + abs(coalesce(sum(uncounted_value), 0)) DESC, root_cause
         """
     ).df()
     by_location = con.execute(
@@ -240,13 +249,17 @@ def reconcile(
         SELECT coalesce(nullif(split_part(location, '-', 1), ''), '(none)') AS location, count(*) AS skus,
                sum(CASE WHEN within_tolerance THEN 1 ELSE 0 END) AS accurate_skus,
                coalesce(sum(variance_value), 0) AS net_value,
-               coalesce(sum(abs_value), 0) AS gross_value
-        FROM detail GROUP BY 1 ORDER BY gross_value DESC
+               coalesce(sum(abs_value), 0) AS gross_value,
+               coalesce(sum(uncounted_value), 0) AS uncounted_value
+        FROM detail GROUP BY 1 ORDER BY gross_value DESC, abs(coalesce(sum(uncounted_value), 0)) DESC, 1
         """
     ).df()
     by_location["accuracy"] = by_location["accurate_skus"] / by_location["skus"]
 
-    book_value = float((detail["system_qty"] * detail["unit_cost"]).sum())
+    book = detail["system_qty"] * detail["unit_cost"]
+    book_value = float(book.sum())
+    # Dollar accuracy compares like with like: variance of counted items over their own book value.
+    counted_book_value = float(book[detail["variance_qty"].notna()].sum())
     total = len(detail)
     exceptions = int((~detail["within_tolerance"]).sum())
     summary = {
@@ -255,10 +268,14 @@ def reconcile(
         "exceptions": exceptions,
         "accuracy_pct": (total - exceptions) / total if total else 1.0,
         "book_value": book_value,
+        "counted_book_value": counted_book_value,
+        "uncounted_skus": int(uncounted.sum()),
+        "uncounted_book_value": float(detail["uncounted_value"].sum()),
+        "blank_system_skus": int(detail["blank_system_lines"].gt(0).sum()),
         "net_variance_value": float(detail["variance_value"].sum()),
         "gross_variance_value": float(detail["abs_value"].sum()),
         "net_variance_units": float(detail["variance_qty"].sum()),
-        "dollar_accuracy_pct": 1 - float(detail["abs_value"].sum()) / book_value if book_value else 1.0,
+        "dollar_accuracy_pct": 1 - float(detail["abs_value"].sum()) / counted_book_value if counted_book_value else None,
         "explained_value": float(
             detail.loc[~detail["root_cause"].isin(["Within tolerance", "Unexplained"]), "abs_value"].sum()
         ),

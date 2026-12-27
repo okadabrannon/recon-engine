@@ -50,16 +50,22 @@ def main(argv=None) -> int:
 
     s, unit = res.summary, cfg.unit_label
     acc_c = C["green"] if s["accuracy_pct"] >= 0.95 else C["yellow"] if s["accuracy_pct"] >= 0.9 else C["red"]
+    dollar_acc = "n/a" if s["dollar_accuracy_pct"] is None else f"{s['dollar_accuracy_pct']:.1%}"
+    unc_c = C["yellow"] if s["uncounted_skus"] else ""
     net_c = C["red"] if s["net_variance_value"] < 0 else C["green"]
     print(f"\n  {C['cyan']}{C['bold']}▲ recon-engine{C['end']} {C['dim']}v{__version__}{C['end']}\n")
     print(f"  {unit + 's reviewed':<23}{s['skus_reviewed']:>8,}")
-    print(f"  {unit + ' accuracy':<23}{acc_c}{s['accuracy_pct']:>8.1%}{C['end']}")
-    print(f"  Dollar accuracy    {s['dollar_accuracy_pct']:>12.1%}")
-    print(f"  Net variance       {net_c}{s['net_variance_value']:>12,.0f}{C['end']}  USD")
-    print(f"  Gross variance     {s['gross_variance_value']:>12,.0f}  USD")
-    print(f"  Exceptions         {s['exceptions']:>12,}   {C['dim']}({s['explained_pct']:.0%} of $ explained){C['end']}\n")
+    print(f"  {unit + ' accuracy':<23}{acc_c}{s['accuracy_pct']:>8.1%}{C['end']}   {C['dim']}(includes uncounted {unit}s as exceptions){C['end']}")
+    print(f"  Dollar accuracy    {dollar_acc:>12}   {C['dim']}(counted items only){C['end']}")
+    print(f"  Net variance       {net_c}{s['net_variance_value']:>12,.0f}{C['end']}  USD   {C['dim']}(counted items only){C['end']}")
+    print(f"  Gross variance     {s['gross_variance_value']:>12,.0f}  USD   {C['dim']}(counted items only){C['end']}")
+    print(f"  Uncounted book value {unc_c}{s['uncounted_book_value']:>10,.0f}{C['end']}  USD   ({s['uncounted_skus']:,} {unit}{'' if s['uncounted_skus'] == 1 else 's'})")
+    print(f"  Blank system qty   {s['blank_system_skus']:>12,}  {unit}s  {C['dim']}(variance unknown){C['end']}")
+    print(f"  Exceptions         {s['exceptions']:>12,}   {C['dim']}({s['explained_pct']:.0%} of variance $ explained){C['end']}\n")
     for r in res.by_cause.itertuples():
-        print(f"  {C['dim']}•{C['end']} {r.root_cause:<28}{r.skus:>4} {unit}s  {r.gross_value:>11,.0f} USD")
+        uncounted = r.root_cause == "Not counted"
+        value, note = (r.uncounted_value, " uncounted, not in variance") if uncounted else (r.gross_value, "")
+        print(f"  {C['dim']}•{C['end']} {r.root_cause:<28}{r.skus:>4} {unit}s  {value:>11,.0f} USD{C['dim']}{note}{C['end']}")
     if res.warnings:
         print(f"\n  {C['yellow']}Warnings{C['end']}")
         for w in res.warnings:

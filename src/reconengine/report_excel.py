@@ -62,7 +62,7 @@ def render_excel(result: ReconResult, path: str | Path) -> Path:
     ws.title = "Summary"
     ws.sheet_view.showGridLines = False
     ws.column_dimensions["A"].width = 3
-    ws.column_dimensions["B"].width = 34
+    ws.column_dimensions["B"].width = 42
     ws.column_dimensions["C"].width = 22
     ws["B2"] = cfg.company.upper()
     ws["B2"].font = Font(bold=True, color=ACCENT, size=10)
@@ -74,14 +74,16 @@ def render_excel(result: ReconResult, path: str | Path) -> Path:
     rows = [
         (f"{unit}s reviewed", s["skus_reviewed"], UNITS),
         (f"{unit}s within tolerance", s["skus_accurate"], UNITS),
-        (f"{unit} accuracy", s["accuracy_pct"], PCT),
+        (f"{unit} accuracy (includes uncounted)", s["accuracy_pct"], PCT),
         ("Book value", s["book_value"], MONEY),
-        ("Net variance ($)", s["net_variance_value"], MONEY),
-        ("Gross variance ($)", s["gross_variance_value"], MONEY),
-        ("Dollar accuracy", s["dollar_accuracy_pct"], PCT),
-        ("Exceptions", s["exceptions"], UNITS),
-        ("Exception $ explained by rules", s["explained_pct"], PCT),
-        ("Booked but not counted", s["missing_from_count"], UNITS),
+        ("Net variance ($, counted only)", s["net_variance_value"], MONEY),
+        ("Gross variance ($, counted only)", s["gross_variance_value"], MONEY),
+        ("Dollar accuracy (counted only)", "n/a" if s["dollar_accuracy_pct"] is None else s["dollar_accuracy_pct"], PCT),
+        ("Uncounted book value ($)", s["uncounted_book_value"], MONEY),
+        (f"Uncounted {unit}s", s["uncounted_skus"], UNITS),
+        (f"{unit}s with a blank system qty", s["blank_system_skus"], UNITS),
+        ("Exceptions (includes uncounted)", s["exceptions"], UNITS),
+        ("Exception variance $ explained by rules", s["explained_pct"], PCT),
         ("Counted but not in system", s["not_in_system"], UNITS),
     ]
     for i, (label, val, fmt) in enumerate(rows, 6):
@@ -104,11 +106,11 @@ def render_excel(result: ReconResult, path: str | Path) -> Path:
     d = result.detail
     exc = d[~d["within_tolerance"]][[
         "sku", "description", "location", "uom", "unit_cost", "system_qty", "count_qty",
-        "variance_qty", "variance_pct", "variance_value", "root_cause", "evidence",
+        "variance_qty", "variance_pct", "variance_value", "uncounted_value", "root_cause", "evidence",
     ]].rename(columns=lambda c: c.replace("_", " ").title())
     ws = wb.create_sheet("Exceptions")
     fmts = {"Unit Cost": '"$"#,##0.00', "System Qty": UNITS, "Count Qty": UNITS,
-            "Variance Qty": UNITS, "Variance Pct": PCT, "Variance Value": MONEY}
+            "Variance Qty": UNITS, "Variance Pct": PCT, "Variance Value": MONEY, "Uncounted Value": MONEY}
     _write_table(ws, exc, "Exceptions", fmts,
                  widths={"Description": 30, "Root Cause": 26, "Evidence": 70, "Sku": 14})
     if len(exc):
@@ -119,8 +121,9 @@ def render_excel(result: ReconResult, path: str | Path) -> Path:
     # ---- Root causes
     ws = wb.create_sheet("Root Causes")
     rc = result.by_cause.rename(columns={"root_cause": "Root Cause", "skus": f"{unit}s", "net_units": "Net Units",
-                                         "net_value": "Net $", "gross_value": "Gross $"})
-    _write_table(ws, rc, "RootCauses", {"Net Units": UNITS, "Net $": MONEY, "Gross $": MONEY},
+                                         "net_value": "Net $", "gross_value": "Gross $",
+                                         "uncounted_value": "Uncounted $"})
+    _write_table(ws, rc, "RootCauses", {"Net Units": UNITS, "Net $": MONEY, "Gross $": MONEY, "Uncounted $": MONEY},
                  widths={"Root Cause": 30})
     if len(rc):
         ws.conditional_formatting.add(f"E2:E{len(rc)+1}",
@@ -129,15 +132,16 @@ def render_excel(result: ReconResult, path: str | Path) -> Path:
     # ---- Locations
     ws = wb.create_sheet("Locations")
     loc = result.by_location.rename(columns={"location": "Location", "skus": f"{unit}s", "accurate_skus": f"Accurate {unit}s",
-                                             "net_value": "Net $", "gross_value": "Gross $", "accuracy": "Accuracy"})
-    _write_table(ws, loc, "Locations", {"Net $": MONEY, "Gross $": MONEY, "Accuracy": PCT})
+                                             "net_value": "Net $", "gross_value": "Gross $", "uncounted_value": "Uncounted $", "accuracy": "Accuracy"})
+    _write_table(ws, loc, "Locations", {"Net $": MONEY, "Gross $": MONEY, "Uncounted $": MONEY, "Accuracy": PCT})
 
     # ---- Full detail
     ws = wb.create_sheet("Full Detail")
     full = d.drop(columns=["abs_value"]).rename(columns=lambda c: c.replace("_", " ").title())
     _write_table(ws, full, "FullDetail", {"Unit Cost": '"$"#,##0.00', "Variance Value": MONEY,
                                           "Variance Pct": PCT, "System Qty": UNITS, "Count Qty": UNITS,
-                                          "Variance Qty": UNITS}, widths={"Evidence": 70, "Description": 30})
+                                          "Variance Qty": UNITS, "Uncounted Qty": UNITS, "Uncounted Value": MONEY},
+                 widths={"Evidence": 70, "Description": 30})
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
